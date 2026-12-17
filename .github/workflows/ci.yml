@@ -1,0 +1,215 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+
+jobs:
+  validate:
+    name: Frontmatter and public-hygiene gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate YAML frontmatter and internal links
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import datetime, pathlib, re, sys
+
+          roots = ["standards", "guides", "research"]
+          errors = []
+
+          def extract_scalar(fm: str, key: str) -> str | None:
+            m = re.search(rf"^{key}\s*:[ \t]*(.*)$", fm, re.M)
+            if not m:
+              return None
+            val = m.group(1).strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+              val = val[1:-1].strip()
+            return val
+
+          def extract_tags(fm: str) -> list[str] | None:
+            lines = fm.splitlines()
+            for idx, line in enumerate(lines):
+              m = re.match(r"^tags\s*:[ \t]*(.*)$", line)
+              if not m:
+                continue
+              rest = m.group(1).strip()
+              if rest:
+                if not (rest.startswith("[") and rest.endswith("]")):
+                  return [t.strip().strip("'\"") for t in rest.split(",") if t.strip().strip("'\"")]
+                inner = rest[1:-1].strip()
+                if not inner:
+                  return []
+                return [t.strip().strip("'\"") for t in inner.split(",") if t.strip().strip("'\"")]
+              items = []
+              for nxt in lines[idx + 1 :]:
+                if re.match(r"^[A-Za-z0-9_-]+\s*:", nxt):
+                  break
+                item_m = re.match(r"^\s*-\s+(.+?)\s*$", nxt)
+                if item_m:
+                  val = item_m.group(1).strip().strip("'\"")
+                  if val:
+                    items.append(val)
+              return items
+            return None
+
+          for root in roots:
+            base = pathlib.Path(root)
+            if not base.is_dir():
+              errors.append(f"missing directory: {root}")
+              continue
+            for path in sorted(base.rglob("*.md")):
+              if path.is_symlink():
+                errors.append(f"{path}: symlinks are not permitted")
+                continue
+              if path.name == "README.md":
+                continue
+              text = path.read_text(encoding="utf-8")
+              m = re.match(r"^---\r?\n(.*?)\r?\n---(?:\r?\n|$)", text, re.S)
+              if not m:
+                errors.append(f"{path}: missing YAML frontmatter block")
+                continue
+              fm = m.group(1)
+              for key in ("title", "description"):
+                val = extract_scalar(fm, key)
+                if not val:
+                  errors.append(f"{path}: `{key}` must be non-empty")
+              vis = extract_scalar(fm, "visibility")
+              if vis != "public":
+                errors.append(f"{path}: visibility must be `public`")
+              tags = extract_tags(fm)
+              if not tags:
+                errors.append(f"{path}: `tags` must be a non-empty list")
+              upd = extract_scalar(fm, "updated")
+              if not upd or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", upd):
+                errors.append(f"{path}: `updated` must be YYYY-MM-DD")
+              else:
+                try:
+                  datetime.date.fromisoformat(upd)
+                except ValueError:
+                  errors.append(f"{path}: `updated` is not a valid calendar date: {upd}")
+
+          link_re = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+          repo_root = pathlib.Path(".").resolve()
+          for md in sorted(pathlib.Path(".").rglob("*.md")):
+            if ".git" in md.parts or md.is_symlink():
+              continue
+            stripped = re.sub(r"```.*?```", "", md.read_text(encoding="utf-8"), flags=re.S)
+            for match in link_re.finditer(stripped):
+              raw = match.group(1).strip().split()[0]
+              if raw.startswith(("http://", "https://", "mailto:", "#")):
+                continue
+              target_part = raw.split("#", 1)[0]
+              if not target_part:
+                continue
+              resolved = (
+                pathlib.Path(target_part.lstrip("/")).resolve()
+                if target_part.startswith("/")
+                else (md.parent / target_part).resolve()
+              )
+              try:
+                resolved.relative_to(repo_root)
+              except ValueError:
+                errors.append(f"{md}: link escapes repository: {raw}")
+                continue
+              if not resolved.exists():
+                errors.append(f"{md}: broken relative link -> {raw}")
+
+          if errors:
+            for err in errors:
+              print(f"ERROR: {err}", file=sys.stderr)
+            sys.exit(1)
+          print("Frontmatter and internal link checks passed.")
+          PY
+
+      - name: Run fail-closed public-hygiene and leak gate
+        shell: bash
+        env:
+          EXTRA_LEAK_PATTERNS: ${{ vars.EXTRA_LEAK_PATTERNS }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, pathlib, re, subprocess, sys
+
+          # Build literal sensitive markers via concatenation so this file can be scanned too.
+          patterns = [
+            ("rfc1918-10", r"(?<!Req\s)(?<![\d.])10\.(?:\d{1,3}\.){2}\d{1,3}(?![\d.])"),
+            ("rfc1918-172", r"(?<![\d.])172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}(?![\d.])"),
+            ("rfc1918-192", r"(?<![\d.])192\.168(?:\.\d{1,3}){2}(?![\d.])"),
+            ("cgnat-100", r"(?<![\d.])100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])(?:\.\d{1,3}){2}(?![\d.])"),
+            ("link-local", r"(?<![\d.])(?!169\.254\.0\.0/16\b)169\.254\.\d{1,3}\.\d{1,3}(?![\d.])"),
+            ("ts-net", r"\.ts\.net\b"),
+            ("home-path", r"(?<![A-Za-z0-9_.-])/(?:home|Users)/[A-Za-z0-9._-]+(?:/|\b)"),
+            ("mnt-path", r"(?<![A-Za-z0-9_.-])/mnt/[A-Za-z0-9._-]+(?:/|\b)"),
+            ("age-secret-key", "AGE-SECRET-" + "KEY-1"),
+            ("age-v1-header", "age-" + r"encryption\.org/v1"),
+            ("private-key-pem", "BEGIN [A-Z0-9 ]*" + "PRIVATE KEY"),
+            ("visibility-internal", "visibility" + r":\s*internal"),
+          ]
+
+          extra = os.environ.get("EXTRA_LEAK_PATTERNS", "")
+          for idx, raw_pat in enumerate(extra.splitlines(), 1):
+            pat = raw_pat.strip()
+            if pat:
+              patterns.append((f"extra-{idx}", pat))
+
+          compiled = [(name, re.compile(pat)) for name, pat in patterns]
+
+          def is_hidden_or_ctrl(cp: int) -> bool:
+            return (
+              0x200B <= cp <= 0x200F
+              or 0x202A <= cp <= 0x202E
+              or 0x2066 <= cp <= 0x2069
+              or cp == 0xFEFF
+              or 0xE0000 <= cp <= 0xE007F
+              or (0x00 <= cp <= 0x1F and cp not in (9, 10, 13))
+              or (0x7F <= cp <= 0x9F)
+            )
+
+          tracked = [
+            p.decode("utf-8")
+            for p in subprocess.check_output(["git", "ls-files", "-z"]).split(b"\x00")
+            if p
+          ]
+
+          hits = []
+          for rel in tracked:
+            path = pathlib.Path(rel)
+            if path.is_symlink():
+              hits.append(f"{rel}: tracked symlink is not permitted")
+              continue
+            data = path.read_bytes()
+            if b"\x00" in data:
+              continue
+            text = data.decode("utf-8")
+            for lineno, line in enumerate(text.splitlines(), 1):
+              for name, rx in compiled:
+                if rx.search(line):
+                  hits.append(f"{rel}:{lineno}: matched [{name}]")
+              for col, ch in enumerate(line, 1):
+                cp = ord(ch)
+                if is_hidden_or_ctrl(cp):
+                  hits.append(f"{rel}:{lineno}:{col}: hidden/control char U+{cp:04X}")
+
+          if hits:
+            for hit in hits:
+              print(f"ERROR: {hit}", file=sys.stderr)
+            sys.exit(1)
+          print(f"Public-hygiene check passed across {len(tracked)} tracked files.")
+          PY
